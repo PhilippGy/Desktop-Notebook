@@ -11,16 +11,22 @@ Features:
 - Export and Import notebooks as standalone .json files so work is never lost.
 - Left sidebar notebook library (Create, Rename, Delete, Switch).
 - Three paper backgrounds (Plain, Lined, Square Grid) that never reflow text or ink.
-- Full-page click-anywhere text editor with Word-style paragraph wrapping/reflow,
-  wrap-safe pasting, Shift+Click range selection, and cursor-focus management.
-- Word-style floating mini-toolbar over highlighted text (Size, Bold, Underline,
-  and 4-color Text & Underline selectors: Red, Green, Yellow, Blue).
-- Zoom in/out via Ctrl+MouseWheel, Ctrl+Plus / Ctrl+Minus, Ctrl+0 reset, and
-  two-finger trackpad pinch/scroll.
-- Keyboard shortcuts: Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo),
-  Ctrl+Backspace / Ctrl+Delete (word delete), Ctrl+Left / Ctrl+Right (word jump),
-  Ctrl+B (Bold), Ctrl+U (Underline), Ctrl+A/C/X/V.
-- Page creation, deletion (- Page), and smooth 500ms curling page-turn animation.
+- Full-page click-anywhere text editor with Word-style paragraph wrapping/reflow
+  (cascades overflow forward, pulls words back up within the same paragraph, and
+  preserves intentional empty lines created with Enter).
+- Cursor stays hidden on launch until you click the page; creating a new notebook
+  automatically focuses the page so you can start typing immediately.
+- Click, hold Shift, and click elsewhere to select text across lines.
+- Word-style floating mini-toolbar over highlighted text (Size with subtle extra
+  letter spacing, consistent Bold, Underline, and color selectors).
+- Zoom & Pan:
+  - Ctrl+MouseWheel, Ctrl+Plus/Minus, Ctrl+0, and trackpad pinch to zoom.
+  - MouseWheel / two-finger scroll to pan vertically; Shift+MouseWheel horizontally.
+  - Compact floating Zoom & Pan Box on the top-right with theme-matching styling,
+    '-' / '+' buttons, 'Reset' button, right vertical scrollbar, bottom horizontal
+    scrollbar, and clickable zoom percentage to type a custom value.
+- Portrait / Landscape orientation with exact 1:1 half-page split conversion.
+- Smooth 500ms curling page-turn animation.
 - Automatic local JSON persistence in ~/.personal_digital_notebook/notebooks.json.
 """
 
@@ -145,7 +151,6 @@ INK_COLORS = [
     ("Sepia Brown", "#6B4423"),
 ]
 
-# Fixed 4-color set for rich-text color and underline color
 RICH_TEXT_COLORS = [
     ("Red", "#C92A2A"),
     ("Green", "#2B8A3E"),
@@ -191,9 +196,9 @@ class NotebookStorage:
             "style": style,
             "orientation": "portrait",
             "text": "",
-            "formats": [],  # Parallel 2D list of per-character dicts or None
-            "line_is_wrapped": [False],  # True if row is a soft-wrap continuation
-            "strokes": [],  # List of {"color": str, "width": int, "points": [[x, y], ...]}
+            "wrapped": [False],  # Parallel boolean list: True if row is soft-wrapped from previous
+            "formats": [],       # Parallel 2D list of per-character dicts or None
+            "strokes": [],       # List of {"color": str, "width": int, "points": [[x, y], ...]}
         }
 
     def create_default_data(self):
@@ -243,7 +248,7 @@ class NotebookStorage:
 
 
 # =============================================================================
-# VIRTUAL CLICK-ANYWHERE PAPER CANVAS (TEXT + RICH FORMAT + DRAWING + FLIP)
+# VIRTUAL CLICK-ANYWHERE PAPER CANVAS (TEXT + RICH FORMAT + DRAWING + ZOOM)
 # =============================================================================
 class NotebookPageCanvas(tk.Canvas):
     """
@@ -251,10 +256,10 @@ class NotebookPageCanvas(tk.Canvas):
     1. Realistic paper sheet with subtle grain, binding spine, and stacked edge shadow.
     2. Visual background style (Plain, Lined, Square Grid) independent of content.
     3. Full-page click-anywhere character grid editor with Word-style paragraph reflow.
-    4. Per-character formatting (font size, bold, 4-color text, 4-color underline).
+    4. Per-character formatting (size with extra spacing, consistent bold, colors, underline).
     5. Smooth freehand drawing & erasing layer coexisting with text.
     6. Curling 3D-style page-turning animation.
-    7. Zoom support via Ctrl+MouseWheel, Ctrl+/-, Ctrl+0, and trackpad pinch.
+    7. Smooth floating-point zoom & pan.
     """
 
     def __init__(self, master, app, **kwargs):
@@ -263,28 +268,25 @@ class NotebookPageCanvas(tk.Canvas):
             bg=THEME["desk_bg"],
             highlightthickness=0,
             bd=0,
+            takefocus=1,
             **kwargs,
         )
         self.app = app
 
-        # Typography metrics for deterministic virtual character grid (unscaled base)
+        # Base unscaled typography & margin metrics
         self.font_family = self._choose_handwriting_mono_font()
         self.base_font_size = 13
-        self.base_line_h = 28
-        self.base_margin_left = 48
-        self.base_margin_right = 36
-        self.base_margin_top = 44
-        self.base_margin_bottom = 36
+        self.text_font = tkfont.Font(family=self.font_family, size=self.base_font_size)
+        self._font_cache = {(self.base_font_size, False): self.text_font}
+        self.base_char_w = float(max(8, self.text_font.measure("M")))
+        self.base_line_h = 28.0
+        self.base_margin_left = 48.0
+        self.base_margin_right = 36.0
+        self.base_margin_top = 44.0
+        self.base_margin_bottom = 36.0
 
-        self.base_text_font = tkfont.Font(
-            family=self.font_family, size=self.base_font_size
-        )
-        self.base_char_w = max(8, self.base_text_font.measure("M"))
-
-        # Zoom state (0.5x to 2.5x)
+        # Active scaled metrics (updated by set_zoom)
         self.zoom = 1.0
-        self._font_cache = {}
-        self.text_font = self.base_text_font
         self.char_w = self.base_char_w
         self.line_h = self.base_line_h
         self.margin_left = self.base_margin_left
@@ -292,19 +294,21 @@ class NotebookPageCanvas(tk.Canvas):
         self.margin_top = self.base_margin_top
         self.margin_bottom = self.base_margin_bottom
 
-        # Paper geometry (updated dynamically on resize / zoom)
-        self.paper_rect = (40, 20, 840, 1020)
+        # Paper geometry (updated dynamically on resize / zoom / pan)
+        self.paper_rect = (40.0, 20.0, 840.0, 1020.0)
+        self.pan_x = 0.0
+        self.pan_y = 0.0
 
         # Text editor state
         self.lines = [""]
-        self.line_formats = [[]]  # Parallel 2D list of per-char format dicts or None
-        self.line_is_wrapped = [False]  # True if row is soft-wrapped from previous row
+        self.line_wrapped = [False]  # True if row continues previous row in same paragraph
+        self.line_formats = [[]]     # Parallel 2D list of per-char format dicts or None
         self.cursor_row = 0
         self.cursor_col = 0
-        self.preferred_col = None  # Remembers target column across short lines
-        self.sel_anchor = None  # (row, col) or None
+        self.preferred_col = None
+        self.sel_anchor = None       # (row, col) or None
         self.cursor_visible = False
-        self.has_focus = False
+        self.has_page_focus = False  # Cursor hidden until user clicks the page or creates a notebook
         self._blink_job = None
 
         # Per-page Undo / Redo stacks
@@ -338,19 +342,30 @@ class NotebookPageCanvas(tk.Canvas):
         self.bind("<FocusIn>", self._on_focus_in)
         self.bind("<FocusOut>", self._on_focus_out)
 
-        # Zoom bindings (MouseWheel, Linux Button-4/5, trackpad pinch)
+        # Zoom & Pan bindings (MouseWheel, Linux Button-4/5, trackpad pinch/scroll)
         self.bind("<Control-MouseWheel>", self._on_ctrl_mousewheel)
         self.bind("<Control-Button-4>", lambda e: self.change_zoom(0.1))
         self.bind("<Control-Button-5>", lambda e: self.change_zoom(-0.1))
         self.bind("<Control-plus>", lambda e: self.change_zoom(0.1))
         self.bind("<Control-equal>", lambda e: self.change_zoom(0.1))
         self.bind("<Control-minus>", lambda e: self.change_zoom(-0.1))
-        self.bind("<Control-0>", lambda e: self.set_zoom(1.0))
+        self.bind("<Control-0>", lambda e: self.reset_view())
         self.bind("<MouseWheel>", self._on_mousewheel)
-        self.bind("<Button-4>", lambda e: None)
-        self.bind("<Button-5>", lambda e: None)
+        self.bind("<Shift-MouseWheel>", self._on_shift_mousewheel)
+        self.bind("<Button-4>", lambda e: self.pan_by(0, -40))
+        self.bind("<Button-5>", lambda e: self.pan_by(0, 40))
 
         self._schedule_blink()
+
+    def _on_focus_in(self, event=None):
+        self.has_page_focus = True
+        self.cursor_visible = True
+        self.redraw()
+
+    def _on_focus_out(self, event=None):
+        self.has_page_focus = False
+        self.cursor_visible = False
+        self.redraw()
 
     def _choose_handwriting_mono_font(self):
         available = set(tkfont.families())
@@ -369,18 +384,18 @@ class NotebookPageCanvas(tk.Canvas):
                 return f
         return "Courier"
 
-    def _on_focus_in(self, event=None):
-        self.has_focus = True
-        self.cursor_visible = True
-        self.redraw()
-
-    def _on_focus_out(self, event=None):
-        self.has_focus = False
-        self.cursor_visible = False
-        self.redraw()
+    def _get_styled_font(self, size, bold):
+        key = (int(size), bool(bold))
+        if key not in self._font_cache:
+            self._font_cache[key] = tkfont.Font(
+                family=self.font_family,
+                size=int(size),
+                weight="bold" if bold else "normal",
+            )
+        return self._font_cache[key]
 
     # -------------------------------------------------------------------------
-    # ZOOM CONTROLS
+    # ZOOM & PAN CONTROLS
     # -------------------------------------------------------------------------
     def _on_ctrl_mousewheel(self, event):
         delta = 0.1 if event.delta > 0 else -0.1
@@ -388,13 +403,58 @@ class NotebookPageCanvas(tk.Canvas):
         return "break"
 
     def _on_mousewheel(self, event):
-        # On Windows/macOS, two-finger pinch gestures often send Control-MouseWheel,
-        # which is handled above; if Shift/Alt not held, allow subtle pinch zoom
-        # when delta is small or standard Ctrl is active.
+        # Some trackpads send Ctrl flag during two-finger pinch
         if (event.state & 0x0004) != 0:
             delta = 0.1 if event.delta > 0 else -0.1
             self.change_zoom(delta)
             return "break"
+        # Classic vertical scroll / two-finger trackpad scroll
+        step = -40 if event.delta > 0 else 40
+        if (event.state & 0x0001) != 0:
+            self.pan_by(step, 0)
+        else:
+            self.pan_by(0, step)
+        return "break"
+
+    def _on_shift_mousewheel(self, event):
+        step = -40 if event.delta > 0 else 40
+        self.pan_by(step, 0)
+        return "break"
+
+    def pan_by(self, dx, dy):
+        self.pan_x += dx
+        self.pan_y += dy
+        self._on_resize()
+
+    def set_pan_fractions(self, fx=None, fy=None):
+        w = max(420, self.winfo_width())
+        h = max(480, self.winfo_height())
+        x0, y0, x1, y1 = self._compute_unpanned_paper_rect(self.orientation)
+        pw, ph = x1 - x0, y1 - y0
+        if fx is not None:
+            max_px = max(0.0, (pw - w) / 2.0 + 80.0)
+            self.pan_x = (fx - 0.5) * 2.0 * max_px
+        if fy is not None:
+            max_py = max(0.0, (ph - h) / 2.0 + 80.0)
+            self.pan_y = (fy - 0.5) * 2.0 * max_py
+        self._on_resize()
+
+    def get_pan_fractions(self):
+        w = max(420, self.winfo_width())
+        h = max(480, self.winfo_height())
+        x0, y0, x1, y1 = self._compute_unpanned_paper_rect(self.orientation)
+        pw, ph = x1 - x0, y1 - y0
+        max_px = max(1.0, (pw - w) / 2.0 + 80.0)
+        max_py = max(1.0, (ph - h) / 2.0 + 80.0)
+        fx = max(0.0, min(1.0, 0.5 + self.pan_x / (2.0 * max_px)))
+        fy = max(0.0, min(1.0, 0.5 + self.pan_y / (2.0 * max_py)))
+        return fx, fy
+
+    def reset_view(self):
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.set_zoom(1.0)
+        self._on_resize()
 
     def change_zoom(self, delta):
         self.set_zoom(self.zoom + delta)
@@ -406,25 +466,16 @@ class NotebookPageCanvas(tk.Canvas):
         self.zoom = clamped
         scaled_size = max(7, int(round(self.base_font_size * self.zoom)))
         self.text_font = self._get_styled_font(scaled_size, False)
-        self.char_w = max(5, int(round(self.base_char_w * self.zoom)))
-        self.line_h = max(14, int(round(self.base_line_h * self.zoom)))
-        self.margin_left = int(round(self.base_margin_left * self.zoom))
-        self.margin_right = int(round(self.base_margin_right * self.zoom))
-        self.margin_top = int(round(self.base_margin_top * self.zoom))
-        self.margin_bottom = int(round(self.base_margin_bottom * self.zoom))
+        # Keep float-accurate metrics so text never drifts or bleeds at any zoom level
+        self.char_w = max(4.5, self.base_char_w * self.zoom)
+        self.line_h = max(12.0, self.base_line_h * self.zoom)
+        self.margin_left = self.base_margin_left * self.zoom
+        self.margin_right = self.base_margin_right * self.zoom
+        self.margin_top = self.base_margin_top * self.zoom
+        self.margin_bottom = self.base_margin_bottom * self.zoom
         self._on_resize()
         if hasattr(self.app, "_update_zoom_indicator"):
             self.app._update_zoom_indicator()
-
-    def _get_styled_font(self, size, bold):
-        key = (size, bool(bold))
-        if key not in self._font_cache:
-            self._font_cache[key] = tkfont.Font(
-                family=self.font_family,
-                size=size,
-                weight="bold" if bold else "normal",
-            )
-        return self._font_cache[key]
 
     # -------------------------------------------------------------------------
     # UNDO / REDO SNAPSHOTS
@@ -432,8 +483,8 @@ class NotebookPageCanvas(tk.Canvas):
     def _push_undo_state(self):
         snapshot = {
             "lines": list(self.lines),
+            "line_wrapped": list(self.line_wrapped),
             "line_formats": copy.deepcopy(self.line_formats),
-            "line_is_wrapped": list(self.line_is_wrapped),
             "strokes": copy.deepcopy(self.strokes),
             "cursor_row": self.cursor_row,
             "cursor_col": self.cursor_col,
@@ -442,8 +493,8 @@ class NotebookPageCanvas(tk.Canvas):
             top = self.undo_stack[-1]
             if (
                 top["lines"] == snapshot["lines"]
+                and top["line_wrapped"] == snapshot["line_wrapped"]
                 and top["line_formats"] == snapshot["line_formats"]
-                and top["line_is_wrapped"] == snapshot["line_is_wrapped"]
                 and top["strokes"] == snapshot["strokes"]
             ):
                 return
@@ -457,8 +508,8 @@ class NotebookPageCanvas(tk.Canvas):
             return
         current = {
             "lines": list(self.lines),
+            "line_wrapped": list(self.line_wrapped),
             "line_formats": copy.deepcopy(self.line_formats),
-            "line_is_wrapped": list(self.line_is_wrapped),
             "strokes": copy.deepcopy(self.strokes),
             "cursor_row": self.cursor_row,
             "cursor_col": self.cursor_col,
@@ -466,8 +517,8 @@ class NotebookPageCanvas(tk.Canvas):
         self.redo_stack.append(current)
         prev = self.undo_stack.pop()
         self.lines = list(prev["lines"])
+        self.line_wrapped = list(prev["line_wrapped"])
         self.line_formats = copy.deepcopy(prev["line_formats"])
-        self.line_is_wrapped = list(prev.get("line_is_wrapped", [False] * len(self.lines)))
         self._sync_formats_shape()
         self.strokes = copy.deepcopy(prev["strokes"])
         self.cursor_row = min(prev["cursor_row"], len(self.lines) - 1)
@@ -481,8 +532,8 @@ class NotebookPageCanvas(tk.Canvas):
             return
         current = {
             "lines": list(self.lines),
+            "line_wrapped": list(self.line_wrapped),
             "line_formats": copy.deepcopy(self.line_formats),
-            "line_is_wrapped": list(self.line_is_wrapped),
             "strokes": copy.deepcopy(self.strokes),
             "cursor_row": self.cursor_row,
             "cursor_col": self.cursor_col,
@@ -490,8 +541,8 @@ class NotebookPageCanvas(tk.Canvas):
         self.undo_stack.append(current)
         nxt = self.redo_stack.pop()
         self.lines = list(nxt["lines"])
+        self.line_wrapped = list(nxt["line_wrapped"])
         self.line_formats = copy.deepcopy(nxt["line_formats"])
-        self.line_is_wrapped = list(nxt.get("line_is_wrapped", [False] * len(self.lines)))
         self._sync_formats_shape()
         self.strokes = copy.deepcopy(nxt["strokes"])
         self.cursor_row = min(nxt["cursor_row"], len(self.lines) - 1)
@@ -504,18 +555,18 @@ class NotebookPageCanvas(tk.Canvas):
     # PAGE DATA LOADING & SERIALIZATION
     # -------------------------------------------------------------------------
     def _sync_formats_shape(self):
-        """Ensure line_formats and line_is_wrapped strictly match self.lines."""
+        """Ensure line_formats and line_wrapped strictly match self.lines."""
         while len(self.line_formats) < len(self.lines):
             self.line_formats.append([])
         if len(self.line_formats) > len(self.lines):
             del self.line_formats[len(self.lines) :]
 
-        while len(self.line_is_wrapped) < len(self.lines):
-            self.line_is_wrapped.append(False)
-        if len(self.line_is_wrapped) > len(self.lines):
-            del self.line_is_wrapped[len(self.lines) :]
-        if self.line_is_wrapped:
-            self.line_is_wrapped[0] = False
+        while len(self.line_wrapped) < len(self.lines):
+            self.line_wrapped.append(False)
+        if len(self.line_wrapped) > len(self.lines):
+            del self.line_wrapped[len(self.lines) :]
+        if self.line_wrapped:
+            self.line_wrapped[0] = False
 
         for r, line_str in enumerate(self.lines):
             row_fmt = self.line_formats[r]
@@ -525,16 +576,16 @@ class NotebookPageCanvas(tk.Canvas):
                 del row_fmt[len(line_str) :]
 
     def load_page(self, page_data):
-        """Load text, character formatting, orientation, and strokes from page dict."""
+        """Load text, wrapped flags, character formatting, orientation, and strokes."""
         self.orientation = page_data.get("orientation", "portrait")
         raw_text = page_data.get("text", "")
         self.lines = raw_text.split("\n") if raw_text else [""]
 
+        saved_wrapped = page_data.get("wrapped", [])
+        self.line_wrapped = list(saved_wrapped) if saved_wrapped else [False] * len(self.lines)
+
         saved_formats = page_data.get("formats", [])
         self.line_formats = copy.deepcopy(saved_formats) if saved_formats else []
-
-        saved_wrapped = page_data.get("line_is_wrapped", [])
-        self.line_is_wrapped = list(saved_wrapped) if saved_wrapped else [False] * len(self.lines)
         self._sync_formats_shape()
 
         self.strokes = [
@@ -553,13 +604,13 @@ class NotebookPageCanvas(tk.Canvas):
         self._on_resize()
 
     def export_page_state(self):
-        """Return current text, character formatting, orientation, and strokes for saving."""
+        """Return current text, wrapped flags, formatting, orientation, and strokes."""
         self._sync_formats_shape()
         return {
             "orientation": self.orientation,
             "text": "\n".join(self.lines),
+            "wrapped": list(self.line_wrapped),
             "formats": copy.deepcopy(self.line_formats),
-            "line_is_wrapped": list(self.line_is_wrapped),
             "strokes": self.strokes,
         }
 
@@ -568,10 +619,8 @@ class NotebookPageCanvas(tk.Canvas):
     # -------------------------------------------------------------------------
     def _get_symmetric_half_dims(self):
         """
-        Compute unified (half_cols, half_rows) in base (1.0x zoom) metrics so that:
-        - Portrait  = half_cols wide  x (2 * half_rows) tall
-        - Landscape = (2 * half_cols) wide x half_rows tall
-        Every half-page has the exact same character and pixel capacity in both modes.
+        Compute unified (half_cols, half_rows) based on the unscaled (zoom=1.0)
+        window size so zooming never alters text wrapping or page layout capacity.
         """
         w = max(420, self.winfo_width())
         h = max(480, self.winfo_height())
@@ -584,21 +633,15 @@ class NotebookPageCanvas(tk.Canvas):
         chrome_w = self.base_margin_left + self.base_margin_right
         chrome_h = self.base_margin_top + self.base_margin_bottom
 
-        max_portrait_cols = max(
-            20, int((min(880, avail_w) - chrome_w) // self.base_char_w)
-        )
-        max_landscape_half_cols = max(
-            20, int((avail_w - chrome_w) // (2 * self.base_char_w))
-        )
+        max_portrait_cols = max(20, int((min(880, avail_w) - chrome_w) // self.base_char_w))
+        max_landscape_half_cols = max(20, int((avail_w - chrome_w) // (2 * self.base_char_w)))
         half_cols = min(max_portrait_cols, max_landscape_half_cols)
 
-        max_portrait_half_rows = max(
-            6, int((avail_h - chrome_h) // (2 * self.base_line_h))
-        )
+        max_portrait_half_rows = max(6, int((avail_h - chrome_h) // (2 * self.base_line_h)))
         half_rows = max_portrait_half_rows
         return half_cols, half_rows
 
-    def _compute_paper_rect_for(self, orientation):
+    def _compute_unpanned_paper_rect(self, orientation):
         w = max(420, self.winfo_width())
         h = max(480, self.winfo_height())
         half_cols, half_rows = self._get_symmetric_half_dims()
@@ -613,18 +656,28 @@ class NotebookPageCanvas(tk.Canvas):
             page_w = chrome_w + half_cols * self.char_w
             page_h = chrome_h + (2 * half_rows) * self.line_h
 
-        x0 = (w - page_w) // 2
-        y0 = (h - page_h) // 2
+        x0 = (w - page_w) / 2.0
+        y0 = (h - page_h) / 2.0
         return (x0, y0, x0 + page_w, y0 + page_h)
+
+    def _compute_paper_rect_for(self, orientation):
+        x0, y0, x1, y1 = self._compute_unpanned_paper_rect(orientation)
+        w = max(420, self.winfo_width())
+        h = max(480, self.winfo_height())
+        pw, ph = x1 - x0, y1 - y0
+        max_px = max(0.0, (pw - w) / 2.0 + 80.0)
+        max_py = max(0.0, (ph - h) / 2.0 + 80.0)
+        self.pan_x = max(-max_px, min(max_px, self.pan_x))
+        self.pan_y = max(-max_py, min(max_py, self.pan_y))
+        return (x0 - self.pan_x, y0 - self.pan_y, x1 - self.pan_x, y1 - self.pan_y)
 
     def _on_resize(self, event=None):
         self.paper_rect = self._compute_paper_rect_for(self.orientation)
         self.redraw()
+        if hasattr(self.app, "_sync_zoom_box_scrollbars"):
+            self.app._sync_zoom_box_scrollbars()
 
     def convert_orientation(self, new_orientation):
-        """
-        Convert page between portrait and landscape with exact 1:1 half-page geometry.
-        """
         if new_orientation == self.orientation:
             return
 
@@ -670,7 +723,7 @@ class NotebookPageCanvas(tk.Canvas):
 
             self.lines = new_lines if new_lines else [""]
             self.line_formats = new_fmts if new_fmts else [[]]
-            self.line_is_wrapped = [False] * len(self.lines)
+            self.line_wrapped = [False] * len(self.lines)
 
             split_y_paper = self.base_margin_top + split_row * self.base_line_h
             right_x_shift = right_col_offset * self.base_char_w
@@ -725,7 +778,7 @@ class NotebookPageCanvas(tk.Canvas):
 
             self.lines = top_lines if top_lines else [""]
             self.line_formats = top_fmts if top_fmts else [[]]
-            self.line_is_wrapped = [False] * len(self.lines)
+            self.line_wrapped = [False] * len(self.lines)
 
             split_x_paper = self.base_margin_left + split_col * self.base_char_w
             bot_y_shift = split_row * self.base_line_h
@@ -822,8 +875,8 @@ class NotebookPageCanvas(tk.Canvas):
 
     def _canvas_to_grid(self, cx, cy):
         tx0, ty0, _, _, max_cols, max_rows = self._get_text_bounds()
-        rel_x = max(0, cx - tx0)
-        rel_y = max(0, cy - ty0)
+        rel_x = max(0.0, cx - tx0)
+        rel_y = max(0.0, cy - ty0)
         col = min(max_cols - 1, int(round(rel_x / self.char_w)))
         row = min(max_rows - 1, int(rel_y // self.line_h))
         return row, col
@@ -841,25 +894,25 @@ class NotebookPageCanvas(tk.Canvas):
         return x0 + px * self.zoom, y0 + py * self.zoom
 
     # -------------------------------------------------------------------------
-    # MOUSE & PEN INTERACTION (WRITE vs DRAW vs ERASER + SHIFT-CLICK SELECT)
+    # MOUSE & PEN INTERACTION (WRITE vs DRAW vs ERASER)
     # -------------------------------------------------------------------------
     def _on_mouse_down(self, event):
         if self.is_animating:
             return
         self.focus_set()
+        self.has_page_focus = True
 
         x0, y0, x1, y1 = self.paper_rect
         if not (x0 <= event.x <= x1 and y0 <= event.y <= y1):
             return
 
         mode = self.app.current_mode.get()
-        shift = (event.state & 0x0001) != 0
+        shift_held = (event.state & 0x0001) != 0
 
         if mode == "write":
             row, col = self._canvas_to_grid(event.x, event.y)
-            if shift:
-                # Shift+Click: keep existing anchor (or previous cursor position)
-                # and extend selection to the newly clicked position.
+            if shift_held:
+                # Shift+Click extends selection from previous anchor/cursor to clicked cell
                 if self.sel_anchor is None:
                     self.sel_anchor = (self.cursor_row, self.cursor_col)
                 self._ensure_grid_exists(row, col)
@@ -928,16 +981,14 @@ class NotebookPageCanvas(tk.Canvas):
             self.app.trigger_autosave()
 
     def _erase_near(self, cx, cy, radius=14):
-        x0, y0, _, _ = self.paper_rect
-        px, py = (cx - x0) / self.zoom, (cy - y0) / self.zoom
-        scaled_r = radius / self.zoom
+        px, py = self._canvas_to_norm_paper(cx, cy)
+        norm_r = radius / max(0.5, self.zoom)
         kept = []
         changed = False
         for stroke in self.strokes:
             hit = False
-            pts = stroke["points"]
-            for i in range(len(pts)):
-                if math.hypot(pts[i][0] - px, pts[i][1] - py) <= scaled_r:
+            for pt in stroke["points"]:
+                if math.hypot(pt[0] - px, pt[1] - py) <= norm_r:
                     hit = True
                     break
             if hit:
@@ -949,13 +1000,121 @@ class NotebookPageCanvas(tk.Canvas):
             self.redraw()
 
     # -------------------------------------------------------------------------
-    # FULL-PAGE CLICK-TO-POSITION TEXT EDITOR & WORD-STYLE PARAGRAPH REFLOW
+    # WORD-STYLE PARAGRAPH REFLOW ENGINE
+    # -------------------------------------------------------------------------
+    def _reflow_paragraph(self, target_row, max_cols, max_rows):
+        """
+        Reflow the contiguous paragraph containing target_row like Microsoft Word:
+        - Soft-wrapped rows (line_wrapped[r] == True) belong to the same paragraph
+          as row r-1.
+        - Hard-newline rows (line_wrapped[r] == False), including intentional empty
+          lines, start a new paragraph and are NEVER merged or overwritten.
+        - Overflow cascades cleanly down through the paragraph; deleting text pulls
+          words up from the following wrapped row(s) of the same paragraph.
+        """
+        self._sync_formats_shape()
+        if not self.lines:
+            return
+
+        r_start = max(0, min(target_row, len(self.lines) - 1))
+        while r_start > 0 and self.line_wrapped[r_start]:
+            r_start -= 1
+
+        r_end = r_start
+        while r_end + 1 < len(self.lines) and self.line_wrapped[r_end + 1]:
+            r_end += 1
+
+        # Flatten paragraph into (full_text, full_formats, cursor_offset)
+        full_text = ""
+        full_fmts = []
+        cursor_offset = None
+        for r in range(r_start, r_end + 1):
+            if r > r_start:
+                # Re-insert a separating space only if previous row doesn't end with space
+                # and current row doesn't begin with space
+                if (
+                    full_text
+                    and not full_text.endswith(" ")
+                    and self.lines[r]
+                    and not self.lines[r].startswith(" ")
+                ):
+                    full_text += " "
+                    full_fmts.append(None)
+            if r == self.cursor_row:
+                cursor_offset = len(full_text) + self.cursor_col
+            full_text += self.lines[r]
+            full_fmts.extend(self.line_formats[r])
+
+        # Re-wrap flattened paragraph to max_cols, tracking cursor_offset
+        new_rows = []
+        new_fmts = []
+        new_cursor_r = r_start
+        new_cursor_c = 0
+
+        pos = 0
+        total_len = len(full_text)
+        if total_len == 0:
+            new_rows = [""]
+            new_fmts = [[]]
+        else:
+            while pos < total_len:
+                if total_len - pos <= max_cols:
+                    chunk_end = total_len
+                    next_pos = total_len
+                else:
+                    # Break at last space within max_cols
+                    space_idx = full_text.rfind(" ", pos + 1, pos + max_cols + 1)
+                    if space_idx != -1:
+                        chunk_end = space_idx
+                        next_pos = space_idx + 1
+                    else:
+                        chunk_end = pos + max_cols
+                        next_pos = chunk_end
+
+                if (
+                    cursor_offset is not None
+                    and pos <= cursor_offset <= chunk_end
+                ):
+                    new_cursor_r = r_start + len(new_rows)
+                    new_cursor_c = cursor_offset - pos
+
+                new_rows.append(full_text[pos:chunk_end])
+                new_fmts.append(full_fmts[pos:chunk_end])
+                pos = next_pos
+
+            if cursor_offset is not None and cursor_offset >= total_len:
+                new_cursor_r = r_start + len(new_rows) - 1
+                new_cursor_c = len(new_rows[-1])
+
+        # Cap paragraph growth only if page hits max_rows
+        if r_start + len(new_rows) > max_rows:
+            keep = max(1, max_rows - r_start)
+            new_rows = new_rows[:keep]
+            new_fmts = new_fmts[:keep]
+
+        new_wrapped = [False] + [True] * (len(new_rows) - 1)
+        if r_start > 0 and self.line_wrapped[r_start]:
+            new_wrapped[0] = True
+
+        # Replace slice in document without touching subsequent paragraphs / blank lines
+        self.lines[r_start : r_end + 1] = new_rows
+        self.line_formats[r_start : r_end + 1] = new_fmts
+        self.line_wrapped[r_start : r_end + 1] = new_wrapped
+
+        if cursor_offset is not None:
+            self.cursor_row = max(0, min(new_cursor_r, len(self.lines) - 1))
+            self.cursor_col = max(0, min(new_cursor_c, len(self.lines[self.cursor_row])))
+
+        self._sync_formats_shape()
+
+    # -------------------------------------------------------------------------
+    # FULL-PAGE CLICK-TO-POSITION TEXT EDITOR & RICH FORMATTING LOGIC
     # -------------------------------------------------------------------------
     def _ensure_grid_exists(self, target_row, target_col):
         while len(self.lines) <= target_row:
             self.lines.append("")
             self.line_formats.append([])
-            self.line_is_wrapped.append(False)
+            self.line_wrapped.append(False)
         line = self.lines[target_row]
         if len(line) < target_col:
             pad = target_col - len(line)
@@ -968,125 +1127,6 @@ class NotebookPageCanvas(tk.Canvas):
         self.cursor_row = row
         self.cursor_col = col
         self.preferred_col = None
-
-    def _reflow_paragraph(self, row_idx, max_cols, max_rows):
-        """
-        Microsoft Word-style paragraph reflow:
-        - Identifies the contiguous paragraph containing row_idx (rows joined by
-          line_is_wrapped == True; hard Enter newlines always act as boundaries).
-        - Re-wraps the entire paragraph text to max_cols cleanly at word boundaries.
-        - Intentional empty lines or hard-newline rows below are preserved (pushed
-          down if the paragraph grows, pulled up if the paragraph shrinks).
-        - Keeps cursor_row / cursor_col accurately mapped to the same logical character.
-        """
-        if not self.lines:
-            return
-        self._sync_formats_shape()
-        row_idx = max(0, min(row_idx, len(self.lines) - 1))
-
-        # Find paragraph start & end
-        p_start = row_idx
-        while p_start > 0 and self.line_is_wrapped[p_start]:
-            p_start -= 1
-
-        p_end = row_idx
-        while (
-            p_end + 1 < len(self.lines) and self.line_is_wrapped[p_end + 1]
-        ):
-            p_end += 1
-
-        # Compute flat character offset of cursor within the paragraph
-        cursor_in_para = None
-        flat_chars = []
-        flat_fmts = []
-        for r in range(p_start, p_end + 1):
-            if r == self.cursor_row:
-                cursor_in_para = len(flat_chars) + min(self.cursor_col, len(self.lines[r]))
-            flat_chars.extend(list(self.lines[r]))
-            flat_fmts.extend(self.line_formats[r])
-            # Join wrapped lines with a single space if no trailing space exists
-            if r < p_end:
-                if flat_chars and flat_chars[-1] != " " and self.lines[r + 1] and self.lines[r + 1][0] != " ":
-                    flat_chars.append(" ")
-                    flat_fmts.append(None)
-
-        if cursor_in_para is None:
-            cursor_in_para = len(flat_chars)
-
-        # Re-wrap flat_chars into lines of width <= max_cols
-        new_lines = []
-        new_fmts = []
-        new_wrapped = []
-        pos = 0
-        total = len(flat_chars)
-        new_cursor_row = p_start
-        new_cursor_col = 0
-        cursor_placed = False
-
-        if total == 0:
-            new_lines.append("")
-            new_fmts.append([])
-            new_wrapped.append(False)
-            new_cursor_row = p_start
-            new_cursor_col = 0
-            cursor_placed = True
-
-        while pos < total:
-            is_first = len(new_lines) == 0
-            if pos + max_cols >= total:
-                end = total
-                next_pos = total
-            else:
-                # Look for last space at or before pos + max_cols
-                space_idx = -1
-                for k in range(pos + max_cols, pos, -1):
-                    if flat_chars[k - 1] == " ":
-                        space_idx = k - 1
-                        break
-                if space_idx > pos:
-                    end = space_idx
-                    next_pos = space_idx + 1
-                else:
-                    end = pos + max_cols
-                    next_pos = end
-
-            chunk_str = "".join(flat_chars[pos:end])
-            chunk_fmt = list(flat_fmts[pos:end])
-            cur_r = p_start + len(new_lines)
-            new_lines.append(chunk_str)
-            new_fmts.append(chunk_fmt)
-            new_wrapped.append(not is_first)
-
-            if not cursor_placed and pos <= cursor_in_para <= next_pos:
-                if cursor_in_para <= end:
-                    new_cursor_row = cur_r
-                    new_cursor_col = cursor_in_para - pos
-                    cursor_placed = True
-                elif next_pos == total:
-                    new_cursor_row = cur_r
-                    new_cursor_col = len(chunk_str)
-                    cursor_placed = True
-
-            pos = next_pos
-
-        if not cursor_placed:
-            new_cursor_row = p_start + len(new_lines) - 1
-            new_cursor_col = len(new_lines[-1])
-
-        # Replace paragraph rows in place (preserving all subsequent hard-newline rows!)
-        self.lines[p_start : p_end + 1] = new_lines
-        self.line_formats[p_start : p_end + 1] = new_fmts
-        self.line_is_wrapped[p_start : p_end + 1] = new_wrapped
-
-        # Respect page vertical capacity
-        if len(self.lines) > max_rows:
-            del self.lines[max_rows:]
-            del self.line_formats[max_rows:]
-            del self.line_is_wrapped[max_rows:]
-
-        self.cursor_row = min(new_cursor_row, len(self.lines) - 1)
-        self.cursor_col = min(new_cursor_col, len(self.lines[self.cursor_row]))
-        self._sync_formats_shape()
 
     def _get_ordered_selection(self):
         if not self.sel_anchor:
@@ -1113,7 +1153,6 @@ class NotebookPageCanvas(tk.Canvas):
         return "\n".join(parts)
 
     def apply_format_to_selection(self, modifier_fn):
-        """Apply a formatting mutation function to every character in the current selection."""
         sel = self._get_ordered_selection()
         if not sel:
             return False
@@ -1152,7 +1191,7 @@ class NotebookPageCanvas(tk.Canvas):
             self.line_formats[r1] = first_fmt + last_fmt
             del self.lines[r1 + 1 : r2 + 1]
             del self.line_formats[r1 + 1 : r2 + 1]
-            del self.line_is_wrapped[r1 + 1 : r2 + 1]
+            del self.line_wrapped[r1 + 1 : r2 + 1]
         self.cursor_row, self.cursor_col = r1, c1
         self.sel_anchor = None
         return True
@@ -1170,7 +1209,7 @@ class NotebookPageCanvas(tk.Canvas):
                 )
                 del self.lines[self.cursor_row]
                 del self.line_formats[self.cursor_row]
-                del self.line_is_wrapped[self.cursor_row]
+                del self.line_wrapped[self.cursor_row]
                 self.cursor_row -= 1
                 self.cursor_col = prev_len
                 self._reflow_paragraph(self.cursor_row, max_cols, max_rows)
@@ -1201,7 +1240,7 @@ class NotebookPageCanvas(tk.Canvas):
                 )
                 del self.lines[self.cursor_row + 1]
                 del self.line_formats[self.cursor_row + 1]
-                del self.line_is_wrapped[self.cursor_row + 1]
+                del self.line_wrapped[self.cursor_row + 1]
                 self._reflow_paragraph(self.cursor_row, max_cols, max_rows)
             return
 
@@ -1251,7 +1290,6 @@ class NotebookPageCanvas(tk.Canvas):
         ctrl = (event.state & 0x0004) != 0 or (event.state & 0x0008) != 0
         ks = event.keysym.lower()
 
-        # Global Undo / Redo (works in both Write and Draw modes)
         if ctrl and ks == "z" and not shift:
             self.undo()
             return "break"
@@ -1259,18 +1297,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.redo()
             return "break"
 
-        # Zoom shortcuts
-        if ctrl and ks in ("plus", "equal", "kp_add"):
-            self.change_zoom(0.1)
-            return "break"
-        if ctrl and ks in ("minus", "kp_subtract"):
-            self.change_zoom(-0.1)
-            return "break"
-        if ctrl and ks == "0":
-            self.set_zoom(1.0)
-            return "break"
-
-        # Automatically switch to Write mode if user types printable text (without Ctrl)
         if (
             self.app.current_mode.get() != "write"
             and not ctrl
@@ -1284,7 +1310,6 @@ class NotebookPageCanvas(tk.Canvas):
 
         _, _, _, _, max_cols, max_rows = self._get_text_bounds()
 
-        # Rich-Text Shortcuts on Selection (Ctrl+B, Ctrl+U)
         if ctrl and ks == "b":
             self.app._toggle_selected_bold()
             return "break"
@@ -1292,7 +1317,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.app._toggle_selected_underline()
             return "break"
 
-        # Select All (Ctrl+A)
         if ctrl and ks == "a":
             self.sel_anchor = (0, 0)
             self.cursor_row = len(self.lines) - 1
@@ -1300,7 +1324,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.redraw()
             return "break"
 
-        # Copy / Cut / Paste (Ctrl+C, Ctrl+X, Ctrl+V)
         if ctrl and ks == "c":
             txt = self._get_selected_text()
             if txt:
@@ -1334,7 +1357,6 @@ class NotebookPageCanvas(tk.Canvas):
                 self.app.trigger_autosave()
             return "break"
 
-        # Word-level Backspace / Delete
         if ctrl and event.keysym == "BackSpace":
             self._push_undo_state()
             self._delete_word_backward(max_cols, max_rows)
@@ -1351,7 +1373,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.app.trigger_autosave()
             return "break"
 
-        # Navigation Keys
         if event.keysym in ("Left", "Right", "Up", "Down", "Home", "End"):
             if shift and not self.sel_anchor:
                 self.sel_anchor = (self.cursor_row, self.cursor_col)
@@ -1393,7 +1414,7 @@ class NotebookPageCanvas(tk.Canvas):
                     if self.cursor_row >= len(self.lines):
                         self.lines.append("")
                         self.line_formats.append([])
-                        self.line_is_wrapped.append(False)
+                        self.line_wrapped.append(False)
                     self.cursor_col = min(
                         self.preferred_col, len(self.lines[self.cursor_row])
                     )
@@ -1410,10 +1431,8 @@ class NotebookPageCanvas(tk.Canvas):
             self.redraw()
             return "break"
 
-        # Any editing action resets IDE vertical column memory
         self.preferred_col = None
 
-        # Enter / Return
         if event.keysym in ("Return", "KP_Enter"):
             self._push_undo_state()
             self._delete_selection()
@@ -1423,7 +1442,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.app.trigger_autosave()
             return "break"
 
-        # Backspace
         if event.keysym == "BackSpace":
             self._push_undo_state()
             if not self._delete_selection():
@@ -1445,7 +1463,7 @@ class NotebookPageCanvas(tk.Canvas):
                     )
                     del self.lines[self.cursor_row]
                     del self.line_formats[self.cursor_row]
-                    del self.line_is_wrapped[self.cursor_row]
+                    del self.line_wrapped[self.cursor_row]
                     self.cursor_row -= 1
                     self.cursor_col = prev_len
             self._reflow_paragraph(self.cursor_row, max_cols, max_rows)
@@ -1454,7 +1472,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.app.trigger_autosave()
             return "break"
 
-        # Delete
         if event.keysym == "Delete":
             self._push_undo_state()
             if not self._delete_selection():
@@ -1474,14 +1491,13 @@ class NotebookPageCanvas(tk.Canvas):
                     )
                     del self.lines[self.cursor_row + 1]
                     del self.line_formats[self.cursor_row + 1]
-                    del self.line_is_wrapped[self.cursor_row + 1]
+                    del self.line_wrapped[self.cursor_row + 1]
             self._reflow_paragraph(self.cursor_row, max_cols, max_rows)
             self._reset_blink()
             self.redraw()
             self.app.trigger_autosave()
             return "break"
 
-        # Tab
         if event.keysym == "Tab":
             self._push_undo_state()
             self._delete_selection()
@@ -1491,7 +1507,6 @@ class NotebookPageCanvas(tk.Canvas):
             self.app.trigger_autosave()
             return "break"
 
-        # Printable character input
         if not ctrl and event.char and event.char.isprintable():
             self._push_undo_state()
             self._delete_selection()
@@ -1510,25 +1525,20 @@ class NotebookPageCanvas(tk.Canvas):
             self.line_formats[self.cursor_row] = fmt[: self.cursor_col]
             self.lines.insert(self.cursor_row + 1, line[self.cursor_col :])
             self.line_formats.insert(self.cursor_row + 1, fmt[self.cursor_col :])
-            # Intentional hard newline -> NOT a wrapped continuation!
-            self.line_is_wrapped.insert(self.cursor_row + 1, False)
+            # Hard newline always starts a new paragraph
+            self.line_wrapped.insert(self.cursor_row + 1, False)
             self.cursor_row += 1
             self.cursor_col = 0
 
     def _insert_text_raw(self, text_str, max_cols, max_rows):
-        """
-        Insert single or multi-line text using Word-style paragraph reflow.
-        """
         text_str = text_str.replace("\r\n", "\n").replace("\r", "\n")
         for ch in text_str:
             if ch == "\n":
                 self._insert_newline(max_rows)
                 continue
-
             if ch == "\t":
                 self._insert_text_raw("    ", max_cols, max_rows)
                 continue
-
             if not ch.isprintable():
                 continue
 
@@ -1550,7 +1560,7 @@ class NotebookPageCanvas(tk.Canvas):
             self._reflow_paragraph(self.cursor_row, max_cols, max_rows)
 
     def _schedule_blink(self):
-        if self.has_focus:
+        if self.has_page_focus:
             self.cursor_visible = not self.cursor_visible
             if not self.is_animating and self.app.current_mode.get() == "write":
                 self.redraw()
@@ -1559,7 +1569,7 @@ class NotebookPageCanvas(tk.Canvas):
         self._blink_job = self.after(530, self._schedule_blink)
 
     def _reset_blink(self):
-        self.cursor_visible = self.has_focus
+        self.cursor_visible = self.has_page_focus
 
     # -------------------------------------------------------------------------
     # RENDERING PIPELINE (PAPER, BACKGROUND STYLE, RICH TEXT, STROKES, FLIP)
@@ -1572,20 +1582,18 @@ class NotebookPageCanvas(tk.Canvas):
 
         x0, y0, x1, y1 = self.paper_rect
 
-        # 1. Stacked underlying notebook pages edge effect
         for offset in (6, 4, 2):
-            off = offset * self.zoom
+            off_s = offset * self.zoom
             self.create_rectangle(
-                x0 + off,
-                y0 + off,
-                x1 + off,
-                y1 + off,
+                x0 + off_s,
+                y0 + off_s,
+                x1 + off_s,
+                y1 + off_s,
                 fill=THEME["paper_stack"] if offset == 2 else THEME["paper_shadow"],
                 outline=THEME["paper_edge"],
                 width=1,
             )
 
-        # 2. Main paper sheet
         self._draw_paper_sheet(
             x0,
             y0,
@@ -1595,23 +1603,22 @@ class NotebookPageCanvas(tk.Canvas):
             lines=self.lines,
             strokes=self.strokes,
             show_cursor=(
-                self.has_focus
+                self.has_page_focus
                 and self.app.current_mode.get() == "write"
                 and not self.is_animating
             ),
         )
 
-        # 3. Curling page-turn overlay when flipping between pages
         if self.is_animating:
             self._draw_page_turn_overlay()
 
-        # 4. Sync floating selection mini-toolbar (Word-style)
         if hasattr(self.app, "_sync_floating_format_bar"):
             self.app._sync_floating_format_bar()
 
     def _draw_paper_sheet(self, x0, y0, x1, y1, style, lines, strokes, show_cursor=False):
         w = x1 - x0
         h = y1 - y0
+        z = self.zoom
 
         self.create_rectangle(
             x0,
@@ -1623,7 +1630,7 @@ class NotebookPageCanvas(tk.Canvas):
             width=1.5,
         )
 
-        spine_w = max(8, int(round(18 * self.zoom)))
+        spine_w = 18 * z
         self.create_rectangle(
             x0 + 1, y0 + 1, x0 + spine_w, y1 - 1, fill=THEME["spine_shadow"], outline=""
         )
@@ -1632,46 +1639,39 @@ class NotebookPageCanvas(tk.Canvas):
         )
 
         for gx, gy in self.grain_dots:
-            px = x0 + spine_w + 4 + gx * max(1, w - spine_w - 12)
-            py = y0 + 10 + gy * max(1, h - 20)
+            px = x0 + (22 * z) + gx * (w - 30 * z)
+            py = y0 + (10 * z) + gy * (h - 20 * z)
             self.create_rectangle(
                 px, py, px + 1, py + 1, fill=THEME["grain_dot"], outline=""
             )
 
         tx0, ty0, _, _, max_cols, max_rows = self._get_text_bounds()
 
-        # Background Pattern Layer
         if style == "lined":
             self.create_line(
-                tx0 - max(5, int(10 * self.zoom)),
-                y0 + 6,
-                tx0 - max(5, int(10 * self.zoom)),
-                y1 - 6,
-                fill=THEME["margin_red"],
-                width=1,
+                tx0 - 10 * z, y0 + 6 * z, tx0 - 10 * z, y1 - 6 * z, fill=THEME["margin_red"], width=1
             )
             for r in range(max_rows + 1):
-                ly = ty0 + r * self.line_h + self.line_h - max(2, int(4 * self.zoom))
-                if ly < y1 - max(6, int(14 * self.zoom)):
+                ly = ty0 + r * self.line_h + self.line_h - (4 * z)
+                if ly < y1 - 14 * z:
                     self.create_line(
-                        x0 + spine_w + 2, ly, x1 - max(6, int(14 * self.zoom)), ly, fill=THEME["line_blue"], width=1
+                        x0 + 20 * z, ly, x1 - 14 * z, ly, fill=THEME["line_blue"], width=1
                     )
         elif style == "grid":
             grid_step = self.line_h
             for r in range(max_rows + 1):
-                ly = ty0 + r * grid_step + grid_step - max(2, int(4 * self.zoom))
-                if ly < y1 - max(6, int(14 * self.zoom)):
+                ly = ty0 + r * grid_step + grid_step - (4 * z)
+                if ly < y1 - 14 * z:
                     self.create_line(
-                        x0 + spine_w + 2, ly, x1 - max(6, int(14 * self.zoom)), ly, fill=THEME["line_blue"], width=1
+                        x0 + 20 * z, ly, x1 - 14 * z, ly, fill=THEME["line_blue"], width=1
                     )
             gx = tx0
-            while gx <= x1 - max(6, int(16 * self.zoom)):
+            while gx <= x1 - 16 * z:
                 self.create_line(
-                    gx, y0 + 12, gx, y1 - 12, fill=THEME["line_blue"], width=1
+                    gx, y0 + 12 * z, gx, y1 - 12 * z, fill=THEME["line_blue"], width=1
                 )
                 gx += grid_step
 
-        # Half-Page Cutoff Margin Ticks
         tick_color = {
             "warm": "#C2B8A8",
             "light_blue": "#A6BDD4",
@@ -1680,22 +1680,22 @@ class NotebookPageCanvas(tk.Canvas):
         if self.orientation == "portrait":
             split_row = max(1, max_rows // 2)
             mid_y = ty0 + split_row * self.line_h
-            if y0 + 16 < mid_y < y1 - 16:
+            if y0 + 16 * z < mid_y < y1 - 16 * z:
                 self.create_line(
-                    x0 - 11, mid_y, x0 - 3, mid_y, fill=tick_color, width=1, dash=(2, 2)
+                    x0 - 11 * z, mid_y, x0 - 3 * z, mid_y, fill=tick_color, width=1, dash=(2, 2)
                 )
                 self.create_line(
-                    x1 + 9, mid_y, x1 + 17, mid_y, fill=tick_color, width=1, dash=(2, 2)
+                    x1 + 9 * z, mid_y, x1 + 17 * z, mid_y, fill=tick_color, width=1, dash=(2, 2)
                 )
         else:
             split_col = max(1, max_cols // 2)
             mid_x = tx0 + split_col * self.char_w
-            if x0 + 24 < mid_x < x1 - 24:
+            if x0 + 24 * z < mid_x < x1 - 24 * z:
                 self.create_line(
-                    mid_x, y0 - 11, mid_x, y0 - 3, fill=tick_color, width=1, dash=(2, 2)
+                    mid_x, y0 - 11 * z, mid_x, y0 - 3 * z, fill=tick_color, width=1, dash=(2, 2)
                 )
                 self.create_line(
-                    mid_x, y1 + 9, mid_x, y1 + 17, fill=tick_color, width=1, dash=(2, 2)
+                    mid_x, y1 + 9 * z, mid_x, y1 + 17 * z, fill=tick_color, width=1, dash=(2, 2)
                 )
 
         # Selection Highlight Layer
@@ -1713,9 +1713,9 @@ class NotebookPageCanvas(tk.Canvas):
                     sx1, _ = self._grid_to_canvas(r, c_end)
                     self.create_rectangle(
                         sx0,
-                        sy0 + 2,
+                        sy0 + 2 * z,
                         sx1,
-                        sy0 + self.line_h - max(2, int(4 * self.zoom)),
+                        sy0 + self.line_h - 4 * z,
                         fill=THEME["selection_bg"],
                         outline="",
                     )
@@ -1735,7 +1735,7 @@ class NotebookPageCanvas(tk.Canvas):
                 lx, ly = self._grid_to_canvas(r, 0)
                 self.create_text(
                     lx,
-                    ly + (self.line_h // 2) - 2,
+                    ly + (self.line_h / 2.0) - 2,
                     text=visible_str,
                     anchor="w",
                     font=self.text_font,
@@ -1746,19 +1746,21 @@ class NotebookPageCanvas(tk.Canvas):
             for c, ch in enumerate(visible_str):
                 fmt = row_fmt[c] or {}
                 cx, cy = self._grid_to_canvas(r, c)
-                mid_y = cy + (self.line_h // 2) - 2
+                mid_y = cy + (self.line_h / 2.0) - 2
 
                 if ch != " ":
                     base_sz = fmt.get("size", self.base_font_size)
                     scaled_sz = max(7, int(round(base_sz * self.zoom)))
-                    is_bold = fmt.get("bold", False)
+                    is_bold = bool(fmt.get("bold", False))
                     fg_col = fmt.get("color") or THEME["ink_text"]
+                    # Consistent anchor="w" and cached font object keep boldness uniform
                     font_obj = self._get_styled_font(scaled_sz, is_bold)
+                    extra_pad = max(0.0, (base_sz - self.base_font_size) * 0.15) * self.zoom
                     self.create_text(
-                        cx + (self.char_w // 2),
+                        cx + extra_pad,
                         mid_y,
                         text=ch,
-                        anchor="center",
+                        anchor="w",
                         font=font_obj,
                         fill=fg_col,
                     )
@@ -1769,7 +1771,7 @@ class NotebookPageCanvas(tk.Canvas):
                         or fmt.get("color")
                         or THEME["ink_text"]
                     )
-                    ul_y = cy + self.line_h - max(3, int(6 * self.zoom))
+                    ul_y = cy + self.line_h - max(3.0, 6.0 * self.zoom)
                     self.create_line(
                         cx,
                         ul_y,
@@ -1779,17 +1781,17 @@ class NotebookPageCanvas(tk.Canvas):
                         width=max(1.0, 1.6 * self.zoom),
                     )
 
-        # Blinking Fountain-Pen Text Cursor (only shown when focused!)
+        # Blinking Fountain-Pen Text Cursor (only when page has focus)
         if show_cursor and self.cursor_visible:
             draw_col = min(self.cursor_col, max_cols)
             cx, cy = self._grid_to_canvas(self.cursor_row, draw_col)
             self.create_line(
                 cx,
-                cy + 3,
+                cy + 3 * z,
                 cx,
-                cy + self.line_h - 5,
+                cy + self.line_h - 5 * z,
                 fill=THEME["accent"],
-                width=max(1.5, 2 * self.zoom),
+                width=max(1.5, 2.0 * z),
             )
 
         # Freehand Ink Drawing Layer
@@ -1805,7 +1807,7 @@ class NotebookPageCanvas(tk.Canvas):
                 self.create_line(
                     *flat,
                     fill=stroke.get("color", THEME["ink_text"]),
-                    width=max(1, stroke.get("width", 2) * self.zoom),
+                    width=max(1.0, stroke.get("width", 2) * self.zoom),
                     capstyle=tk.ROUND,
                     joinstyle=tk.ROUND,
                     smooth=True,
@@ -1904,7 +1906,6 @@ class DigitalNotebookApp(tk.Tk):
         self.geometry("1180x820")
         self.minsize(860, 620)
 
-        # Initialize storage & load notebooks + saved theme
         self.storage = NotebookStorage()
         self.data = self.storage.load()
         self.active_theme_key = self.data.get("theme", "warm")
@@ -1912,13 +1913,11 @@ class DigitalNotebookApp(tk.Tk):
         THEME.update(THEMES.get(self.active_theme_key, THEMES["warm"]))
         self.configure(bg=THEME["desk_bg"])
 
-        # Always start in Fullscreen mode (F11 toggles, Escape exits)
         self.is_fullscreen = True
         self.attributes("-fullscreen", True)
         self.bind("<F11>", self._toggle_fullscreen)
         self.bind("<Escape>", self._exit_fullscreen)
 
-        # Reactive UI state
         self.current_mode = tk.StringVar(value="write")
         self.pen_color = tk.StringVar(value=INK_COLORS[0][1])
         self.pen_width = tk.IntVar(value=2)
@@ -1928,6 +1927,10 @@ class DigitalNotebookApp(tk.Tk):
         self.underline_color = tk.StringVar(value=UNDERLINE_COLORS[0][1])
         self.save_status = tk.StringVar(value="Saved locally")
         self._autosave_job = None
+        self._zoom_scroll_span = 0.28
+        self.zoom_box_visible = False
+        self._zb_vscroll_enabled = False
+        self._zb_hscroll_enabled = False
 
         self._build_ui()
         self._refresh_sidebar()
@@ -2023,18 +2026,372 @@ class DigitalNotebookApp(tk.Tk):
         if hasattr(self, "orientation_btn"):
             self.orientation_btn.configure(bg=THEME["btn_bg"], fg=THEME["ink_text"])
 
-        if hasattr(self, "zoom_label"):
-            self.zoom_label.configure(bg=THEME["toolbar_bg"], fg=THEME["muted_text"])
+        self._apply_theme_to_zoom_box()
 
         self.page_canvas.configure(bg=THEME["desk_bg"])
         self._refresh_sidebar()
         self._update_toolbar_highlights()
         self.page_canvas.redraw()
 
+    # -------------------------------------------------------------------------
+    # ZOOM & PAN BOX
+    # -------------------------------------------------------------------------
     def _update_zoom_indicator(self):
-        if hasattr(self, "zoom_label"):
-            pct = int(round(self.page_canvas.zoom * 100))
-            self.zoom_label.configure(text=f"{pct}%")
+        pct = int(round(self.page_canvas.zoom * 100))
+        if hasattr(self, "zb_pct_btn"):
+            self.zb_pct_btn.configure(text=f"{pct}%")
+        self._sync_zoom_box_scrollbars()
+
+    def _sync_zoom_box_scrollbars(self):
+        if not hasattr(self, "zb_vscroll") or not hasattr(self, "zb_hscroll"):
+            return
+        w = max(420, self.page_canvas.winfo_width())
+        h = max(480, self.page_canvas.winfo_height())
+        x0, y0, x1, y1 = self.page_canvas._compute_unpanned_paper_rect(
+            self.page_canvas.orientation
+        )
+        pw, ph = x1 - x0, y1 - y0
+        can_scroll_x = pw > w
+        can_scroll_y = ph > h
+
+        fx, fy = self.page_canvas.get_pan_fractions()
+        span = self._zoom_scroll_span
+
+        if can_scroll_y:
+            v0 = max(0.0, min(1.0 - span, fy * (1.0 - span)))
+            self.zb_vscroll.set(v0, v0 + span)
+            self._zb_vscroll_enabled = True
+            self.zb_vscroll.configure(
+                bg=THEME["toolbar_border"],
+                troughcolor=THEME["toolbar_bg"],
+                activebackground=THEME["accent"],
+            )
+        else:
+            self.zb_vscroll.set(0.0, 1.0)
+            self._zb_vscroll_enabled = False
+            self.zb_vscroll.configure(
+                bg=THEME["paper_shadow"],
+                troughcolor=THEME["sidebar_bg"],
+                activebackground=THEME["paper_shadow"],
+            )
+
+        if can_scroll_x:
+            h0 = max(0.0, min(1.0 - span, fx * (1.0 - span)))
+            self.zb_hscroll.set(h0, h0 + span)
+            self._zb_hscroll_enabled = True
+            self.zb_hscroll.configure(
+                bg=THEME["toolbar_border"],
+                troughcolor=THEME["toolbar_bg"],
+                activebackground=THEME["accent"],
+            )
+        else:
+            self.zb_hscroll.set(0.0, 1.0)
+            self._zb_hscroll_enabled = False
+            self.zb_hscroll.configure(
+                bg=THEME["paper_shadow"],
+                troughcolor=THEME["sidebar_bg"],
+                activebackground=THEME["paper_shadow"],
+            )
+
+    def _on_zb_vscroll(self, *args):
+        if not self._zb_vscroll_enabled:
+            return
+        if args[0] == "moveto":
+            span = self._zoom_scroll_span
+            fy = float(args[1]) / max(0.001, 1.0 - span)
+            self.page_canvas.set_pan_fractions(fy=max(0.0, min(1.0, fy)))
+        elif args[0] == "scroll":
+            amt = int(args[1]) * 50
+            self.page_canvas.pan_by(0, amt)
+
+    def _on_zb_hscroll(self, *args):
+        if not self._zb_hscroll_enabled:
+            return
+        if args[0] == "moveto":
+            span = self._zoom_scroll_span
+            fx = float(args[1]) / max(0.001, 1.0 - span)
+            self.page_canvas.set_pan_fractions(fx=max(0.0, min(1.0, fx)))
+        elif args[0] == "scroll":
+            amt = int(args[1]) * 50
+            self.page_canvas.pan_by(amt, 0)
+
+    def _draw_zoom_toggle_icon(self):
+        if not hasattr(self, "zb_toggle_btn"):
+            return
+        c = self.zb_toggle_btn
+        c.delete("all")
+        c.configure(
+            bg=THEME["toolbar_bg"],
+            highlightbackground=THEME["accent"] if self.zoom_box_visible else THEME["toolbar_border"],
+        )
+        fg = THEME["ink_text"]
+        accent = THEME["accent"]
+
+        # Magnifying glass circle & handle
+        c.create_oval(5, 4, 21, 20, outline=fg, width=2)
+        c.create_line(19, 18, 25, 24, fill=fg, width=2, capstyle=tk.ROUND)
+
+        if not self.zoom_box_visible:
+            # Open eye inside the glass when zoom box is hidden (click to show)
+            c.create_arc(8, 8, 18, 16, start=15, extent=150, style=tk.ARC, outline=accent, width=1)
+            c.create_arc(8, 8, 18, 16, start=195, extent=150, style=tk.ARC, outline=accent, width=1)
+            c.create_oval(11, 10, 15, 14, fill=accent, outline="")
+        else:
+            # Closed eye inside the glass when zoom box is visible (click to hide)
+            c.create_arc(8, 9, 18, 15, start=200, extent=140, style=tk.ARC, outline=accent, width=2)
+            c.create_line(10, 14, 9, 16, fill=accent, width=1)
+            c.create_line(13, 15, 13, 17, fill=accent, width=1)
+            c.create_line(16, 14, 17, 16, fill=accent, width=1)
+
+    def _toggle_zoom_box(self, event=None):
+        self.zoom_box_visible = not self.zoom_box_visible
+        self._position_zoom_controls()
+        self._draw_zoom_toggle_icon()
+
+    def _position_zoom_controls(self):
+        if self.zoom_box_visible:
+            self.zoom_box.place(relx=1.0, rely=0.0, anchor="ne", x=-75, y=38)
+            tk.Widget.lift(self.zoom_box)
+            # Top-left corner of the zoom box (box width is 166)
+            self.zb_toggle_btn.place(relx=1.0, rely=0.0, anchor="ne", x=-75 - 166 - 4, y=38)
+        else:
+            self.zoom_box.place_forget()
+            # Top-right corner of where the zoom box sits
+            self.zb_toggle_btn.place(relx=1.0, rely=0.0, anchor="ne", x=-75, y=38)
+        # Use tk.Widget.lift because Canvas.lift aliases Canvas.tag_raise
+        tk.Widget.lift(self.zb_toggle_btn)
+
+    def _prompt_manual_zoom(self):
+        cur_pct = int(round(self.page_canvas.zoom * 100))
+        val = simpledialog.askinteger(
+            "Set Zoom",
+            "Enter zoom percentage (50 - 250):",
+            initialvalue=cur_pct,
+            minvalue=50,
+            maxvalue=250,
+            parent=self,
+        )
+        if val is not None:
+            self.page_canvas.set_zoom(val / 100.0)
+
+    def _build_zoom_box(self):
+        """
+        Build the compact theme-aware floating Zoom & Pan Box positioned ~1cm (38px)
+        below the top toolbar and ~2cm (75px) from the right edge of the workspace.
+        Hidden by default; toggled via a square magnifying-glass eye button.
+        """
+        self._zoom_scroll_span = 0.28
+        self.zoom_box_visible = False
+
+        self.zoom_box = tk.Frame(
+            self.page_canvas,
+            bg=THEME["toolbar_bg"],
+            highlightbackground=THEME["accent"],
+            highlightthickness=1,
+            width=166,
+            height=142,
+        )
+        self.zoom_box.pack_propagate(False)
+        self.zoom_box.grid_propagate(False)
+
+        self.zoom_box.grid_rowconfigure(0, weight=1)
+        self.zoom_box.grid_rowconfigure(1, weight=0)
+        self.zoom_box.grid_columnconfigure(0, weight=1)
+        self.zoom_box.grid_columnconfigure(1, weight=0)
+
+        self.zb_inner = tk.Frame(self.zoom_box, bg=THEME["toolbar_bg"])
+        self.zb_inner.grid(row=0, column=0, sticky="nsew", padx=(8, 4), pady=(8, 4))
+
+        self.zb_title_lbl = tk.Label(
+            self.zb_inner,
+            text="ZOOM & PAN",
+            font=("Georgia", 7, "bold"),
+            fg=THEME["muted_text"],
+            bg=THEME["toolbar_bg"],
+        )
+        self.zb_title_lbl.pack(pady=(0, 4))
+
+        self.zb_btn_row = tk.Frame(self.zb_inner, bg=THEME["toolbar_bg"])
+        self.zb_btn_row.pack(pady=(2, 8))
+
+        self.zb_minus_btn = tk.Button(
+            self.zb_btn_row,
+            text="−",
+            font=("Georgia", 13, "bold"),
+            width=2,
+            height=1,
+            bg=THEME["btn_bg"],
+            fg=THEME["ink_text"],
+            activebackground=THEME["accent"],
+            activeforeground=THEME["btn_active_fg"],
+            relief=tk.FLAT,
+            bd=0,
+            highlightbackground=THEME["toolbar_border"],
+            highlightthickness=1,
+            cursor="hand2",
+            command=lambda: self.page_canvas.change_zoom(-0.1),
+        )
+        self.zb_minus_btn.pack(side=tk.LEFT, padx=6)
+
+        self.zb_plus_btn = tk.Button(
+            self.zb_btn_row,
+            text="+",
+            font=("Georgia", 13, "bold"),
+            width=2,
+            height=1,
+            bg=THEME["btn_bg"],
+            fg=THEME["ink_text"],
+            activebackground=THEME["accent"],
+            activeforeground=THEME["btn_active_fg"],
+            relief=tk.FLAT,
+            bd=0,
+            highlightbackground=THEME["toolbar_border"],
+            highlightthickness=1,
+            cursor="hand2",
+            command=lambda: self.page_canvas.change_zoom(0.1),
+        )
+        self.zb_plus_btn.pack(side=tk.LEFT, padx=6)
+
+        self.zb_reset_btn = tk.Button(
+            self.zb_inner,
+            text="Reset",
+            font=("Georgia", 9, "bold"),
+            bg=THEME["accent"],
+            fg=THEME["btn_active_fg"],
+            activebackground=THEME["accent_light"],
+            activeforeground=THEME["btn_active_fg"],
+            relief=tk.FLAT,
+            padx=20,
+            pady=4,
+            cursor="hand2",
+            command=self.page_canvas.reset_view,
+        )
+        self.zb_reset_btn.pack(pady=(0, 2))
+
+        self.zb_vscroll = tk.Scrollbar(
+            self.zoom_box,
+            orient=tk.VERTICAL,
+            width=14,
+            command=self._on_zb_vscroll,
+            bg=THEME["toolbar_border"],
+            troughcolor=THEME["toolbar_bg"],
+            activebackground=THEME["accent"],
+            relief=tk.FLAT,
+            bd=0,
+        )
+        self.zb_vscroll.grid(row=0, column=1, sticky="ns")
+
+        self.zb_hscroll = tk.Scrollbar(
+            self.zoom_box,
+            orient=tk.HORIZONTAL,
+            width=14,
+            command=self._on_zb_hscroll,
+            bg=THEME["toolbar_border"],
+            troughcolor=THEME["toolbar_bg"],
+            activebackground=THEME["accent"],
+            relief=tk.FLAT,
+            bd=0,
+        )
+        self.zb_hscroll.grid(row=1, column=0, sticky="ew")
+
+        self.zb_pct_btn = tk.Button(
+            self.zoom_box,
+            text="100%",
+            font=("Georgia", 7, "bold"),
+            bg=THEME["sidebar_bg"],
+            fg=THEME["ink_text"],
+            activebackground=THEME["accent"],
+            activeforeground=THEME["btn_active_fg"],
+            relief=tk.FLAT,
+            bd=0,
+            padx=2,
+            pady=0,
+            cursor="hand2",
+            command=self._prompt_manual_zoom,
+        )
+        self.zb_pct_btn.grid(row=1, column=1, sticky="nsew")
+
+        # Square magnifying-glass eye toggle button
+        self.zb_toggle_btn = tk.Canvas(
+            self.page_canvas,
+            width=30,
+            height=30,
+            bg=THEME["toolbar_bg"],
+            highlightbackground=THEME["toolbar_border"],
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self.zb_toggle_btn.bind("<Button-1>", self._toggle_zoom_box)
+
+        self._draw_zoom_toggle_icon()
+        self._position_zoom_controls()
+        self._sync_zoom_box_scrollbars()
+
+    def _apply_theme_to_zoom_box(self):
+        if not hasattr(self, "zoom_box"):
+            return
+        self.zoom_box.configure(
+            bg=THEME["toolbar_bg"], highlightbackground=THEME["accent"]
+        )
+        self.zb_inner.configure(bg=THEME["toolbar_bg"])
+        if hasattr(self, "zb_title_lbl"):
+            self.zb_title_lbl.configure(
+                fg=THEME["muted_text"], bg=THEME["toolbar_bg"]
+            )
+        self.zb_btn_row.configure(bg=THEME["toolbar_bg"])
+        for b in (self.zb_minus_btn, self.zb_plus_btn):
+            b.configure(
+                bg=THEME["btn_bg"],
+                fg=THEME["ink_text"],
+                activebackground=THEME["accent"],
+                activeforeground=THEME["btn_active_fg"],
+                highlightbackground=THEME["toolbar_border"],
+            )
+        self.zb_reset_btn.configure(
+            bg=THEME["accent"],
+            fg=THEME["btn_active_fg"],
+            activebackground=THEME["accent_light"],
+            activeforeground=THEME["btn_active_fg"],
+        )
+        self.zb_pct_btn.configure(
+            bg=THEME["sidebar_bg"],
+            fg=THEME["ink_text"],
+            activebackground=THEME["accent"],
+            activeforeground=THEME["btn_active_fg"],
+        )
+        self._sync_zoom_box_scrollbars()
+        self._draw_zoom_toggle_icon()
+        self._position_zoom_controls()
+        self._sync_zoom_box_scrollbars()
+
+    def _apply_theme_to_zoom_box(self):
+        if not hasattr(self, "zoom_box"):
+            return
+        self.zoom_box.configure(
+            bg=THEME["toolbar_bg"], highlightbackground=THEME["toolbar_border"]
+        )
+        self.zb_inner.configure(bg=THEME["toolbar_bg"])
+        self.zb_btn_row.configure(bg=THEME["toolbar_bg"])
+        for b in (self.zb_minus_btn, self.zb_plus_btn):
+            b.configure(
+                bg=THEME["btn_bg"],
+                fg=THEME["ink_text"],
+                activebackground=THEME["accent"],
+                activeforeground=THEME["btn_active_fg"],
+            )
+        self.zb_reset_btn.configure(
+            bg=THEME["accent"],
+            fg=THEME["btn_active_fg"],
+            activebackground=THEME["accent_light"],
+            activeforeground=THEME["btn_active_fg"],
+        )
+        self.zb_pct_btn.configure(
+            bg=THEME["sidebar_bg"],
+            fg=THEME["ink_text"],
+            activebackground=THEME["accent"],
+            activeforeground=THEME["btn_active_fg"],
+        )
+        self._draw_zoom_toggle_icon()
 
     # -------------------------------------------------------------------------
     # DATA ACCESSORS
@@ -2059,7 +2416,6 @@ class DigitalNotebookApp(tk.Tk):
         self.root_pane = tk.Frame(self, bg=THEME["desk_bg"])
         self.root_pane.pack(fill=tk.BOTH, expand=True)
 
-        # === A. LEFT SIDEBAR ===
         self.sidebar = tk.Frame(
             self.root_pane,
             width=245,
@@ -2130,11 +2486,9 @@ class DigitalNotebookApp(tk.Tk):
         )
         self.save_status_lbl.pack(side=tk.LEFT)
 
-        # === RIGHT WORKSPACE ===
         self.workspace = tk.Frame(self.root_pane, bg=THEME["desk_bg"])
         self.workspace.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # === TOP TOOLBAR ===
         self.toolbar = tk.Frame(
             self.workspace,
             height=52,
@@ -2278,16 +2632,6 @@ class DigitalNotebookApp(tk.Tk):
         )
         self.orientation_btn.pack(side=tk.LEFT, padx=(4, 2))
 
-        self.zoom_label = tk.Label(
-            self.toolbar,
-            text="100%",
-            font=("Georgia", 9),
-            fg=THEME["muted_text"],
-            bg=THEME["toolbar_bg"],
-            padx=8,
-        )
-        self.zoom_label.pack(side=tk.LEFT, padx=(6, 0))
-
         self.nav_frame = tk.Frame(self.toolbar, bg=THEME["toolbar_bg"])
         self.nav_frame.pack(side=tk.RIGHT)
 
@@ -2359,11 +2703,11 @@ class DigitalNotebookApp(tk.Tk):
         )
         self.del_page_btn.pack(side=tk.LEFT, padx=(2, 0))
 
-        # === MAIN AREA ===
         self.page_canvas = NotebookPageCanvas(self.workspace, self)
         self.page_canvas.pack(fill=tk.BOTH, expand=True)
 
-        # === FLOATING MINI-TOOLBAR ===
+        self._build_zoom_box()
+
         self.float_bar = tk.Frame(
             self.page_canvas,
             bg=THEME["toolbar_bg"],
@@ -2720,7 +3064,7 @@ class DigitalNotebookApp(tk.Tk):
             py = int(sy0 + self.page_canvas.line_h + 6)
 
         self.float_bar.place(x=px, y=py)
-        self.float_bar.lift()
+        tk.Widget.lift(self.float_bar)
         self.float_visible = True
 
     def _format_selected_text_size(self, delta):
@@ -3015,12 +3359,10 @@ class DigitalNotebookApp(tk.Tk):
         self.data["active_notebook_id"] = new_nb["id"]
         self._refresh_sidebar()
         self._load_active_notebook_and_page()
-        # Instantly focus the canvas so the user can start typing immediately
+        # Focus the canvas immediately so user can start typing right away
         self.set_mode("write")
-        self.page_canvas.cursor_row = 0
-        self.page_canvas.cursor_col = 0
         self.page_canvas.focus_set()
-        self.page_canvas.has_focus = True
+        self.page_canvas.has_page_focus = True
         self.page_canvas.cursor_visible = True
         self.page_canvas.redraw()
         self.trigger_autosave()
@@ -3174,8 +3516,8 @@ class DigitalNotebookApp(tk.Tk):
         exported = self.page_canvas.export_page_state()
         page["orientation"] = exported["orientation"]
         page["text"] = exported["text"]
+        page["wrapped"] = exported["wrapped"]
         page["formats"] = exported["formats"]
-        page["line_is_wrapped"] = exported["line_is_wrapped"]
         page["strokes"] = exported["strokes"]
 
     def trigger_autosave(self):
@@ -3196,5 +3538,10 @@ class DigitalNotebookApp(tk.Tk):
 
 
 if __name__ == "__main__":
-    app = DigitalNotebookApp()
-    app.mainloop()
+    try:
+        app = DigitalNotebookApp()
+        app.mainloop()
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        input("Press Enter to close...")
