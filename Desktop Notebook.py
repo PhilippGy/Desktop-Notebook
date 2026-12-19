@@ -205,10 +205,12 @@ class NotebookStorage:
         return {
             "active_notebook_id": None,
             "theme": "warm",
+            "folders": [],
             "notebooks": [
                 {
                     "id": str(uuid.uuid4()),
                     "name": "Personal",
+                    "folder_id": None,
                     "active_page_index": 0,
                     "pages": [self.create_default_page("lined")],
                 }
@@ -231,6 +233,11 @@ class NotebookStorage:
                 data["active_notebook_id"] = data["notebooks"][0]["id"]
             if data.get("theme") not in THEMES:
                 data["theme"] = "warm"
+            if "folders" not in data or not isinstance(data["folders"], list):
+                data["folders"] = []
+            for nb in data["notebooks"]:
+                if "folder_id" not in nb:
+                    nb["folder_id"] = None
             return data
         except Exception:
             data = self.create_default_data()
@@ -309,6 +316,7 @@ class NotebookPageCanvas(tk.Canvas):
         self.sel_anchor = None       # (row, col) or None
         self.cursor_visible = False
         self.has_page_focus = False  # Cursor hidden until user clicks the page or creates a notebook
+        self.is_dragging_selection = False
         self._blink_job = None
 
         # Per-page Undo / Redo stacks
@@ -336,6 +344,7 @@ class NotebookPageCanvas(tk.Canvas):
         # Event bindings
         self.bind("<Configure>", self._on_resize)
         self.bind("<ButtonPress-1>", self._on_mouse_down)
+        self.bind("<Double-Button-1>", self._on_double_click)
         self.bind("<B1-Motion>", self._on_mouse_drag)
         self.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.bind("<KeyPress>", self._on_key_press)
@@ -408,12 +417,18 @@ class NotebookPageCanvas(tk.Canvas):
             delta = 0.1 if event.delta > 0 else -0.1
             self.change_zoom(delta)
             return "break"
-        # Classic vertical scroll / two-finger trackpad scroll
+        # Classic scroll / two-finger trackpad scroll
         step = -40 if event.delta > 0 else 40
-        if (event.state & 0x0001) != 0:
-            self.pan_by(step, 0)
+        if self.orientation == "landscape":
+            if (event.state & 0x0001) != 0:
+                self.pan_by(0, step)
+            else:
+                self.pan_by(step, 0)
         else:
-            self.pan_by(0, step)
+            if (event.state & 0x0001) != 0:
+                self.pan_by(step, 0)
+            else:
+                self.pan_by(0, step)
         return "break"
 
     def _on_shift_mousewheel(self, event):
@@ -877,7 +892,7 @@ class NotebookPageCanvas(tk.Canvas):
         tx0, ty0, _, _, max_cols, max_rows = self._get_text_bounds()
         rel_x = max(0.0, cx - tx0)
         rel_y = max(0.0, cy - ty0)
-        col = min(max_cols - 1, int(round(rel_x / self.char_w)))
+        col = min(max_cols, int(round(rel_x / self.char_w)))
         row = min(max_rows - 1, int(rel_y // self.line_h))
         return row, col
 
@@ -899,18 +914,26 @@ class NotebookPageCanvas(tk.Canvas):
     def _on_mouse_down(self, event):
         if self.is_animating:
             return
-        self.focus_set()
-        self.has_page_focus = True
 
         x0, y0, x1, y1 = self.paper_rect
         if not (x0 <= event.x <= x1 and y0 <= event.y <= y1):
+            # Clicking outside the page hides the cursor & selection bar
+            self.has_page_focus = False
+            self.cursor_visible = False
+            self.sel_anchor = None
+            self.is_dragging_selection = False
+            self.redraw()
             return
+
+        self.focus_set()
+        self.has_page_focus = True
 
         mode = self.app.current_mode.get()
         shift_held = (event.state & 0x0001) != 0
 
         if mode == "write":
             row, col = self._canvas_to_grid(event.x, event.y)
+            self.is_dragging_selection = True
             if shift_held:
                 # Shift+Click extends selection from previous anchor/cursor to clicked cell
                 if self.sel_anchor is None:
@@ -941,6 +964,39 @@ class NotebookPageCanvas(tk.Canvas):
             self.is_erasing = True
             self._erase_near(event.x, event.y)
 
+    def _on_double_click(self, event):
+        if self.is_animating:
+            return
+        x0, y0, x1, y1 = self.paper_rect
+        if not (x0 <= event.x <= x1 and y0 <= event.y <= y1):
+            return
+        if self.app.current_mode.get() != "write":
+            return
+        self.focus_set()
+        self.has_page_focus = True
+        row, col = self._canvas_to_grid(event.x, event.y)
+        if row >= len(self.lines):
+            return
+        line = self.lines[row]
+        if not line:
+            return
+        col = min(col, len(line) - 1)
+        if line[col] == " ":
+            return
+        start = col
+        while start > 0 and line[start - 1] != " ":
+            start -= 1
+        end = col
+        while end < len(line) and line[end] != " ":
+            end += 1
+        self.sel_anchor = (row, start)
+        self.cursor_row = row
+        self.cursor_col = end
+        self.is_dragging_selection = False
+        self._reset_blink()
+        self.redraw()
+        return "break"
+
     def _on_mouse_drag(self, event):
         if self.is_animating:
             return
@@ -969,6 +1025,7 @@ class NotebookPageCanvas(tk.Canvas):
     def _on_mouse_up(self, event):
         mode = self.app.current_mode.get()
         if mode == "write":
+            self.is_dragging_selection = False
             if self.sel_anchor == (self.cursor_row, self.cursor_col):
                 self.sel_anchor = None
             self.redraw()
@@ -1510,7 +1567,10 @@ class NotebookPageCanvas(tk.Canvas):
         if not ctrl and event.char and event.char.isprintable():
             self._push_undo_state()
             self._delete_selection()
-            self._insert_text_raw(event.char, max_cols, max_rows)
+            if event.char == " " and self.cursor_col >= max_cols:
+                self._insert_newline(max_rows)
+            else:
+                self._insert_text_raw(event.char, max_cols, max_rows)
             self._reset_blink()
             self.redraw()
             self.app.trigger_autosave()
@@ -1931,6 +1991,8 @@ class DigitalNotebookApp(tk.Tk):
         self.zoom_box_visible = False
         self._zb_vscroll_enabled = False
         self._zb_hscroll_enabled = False
+        self._drag_notebook_id = None
+        self._drag_start_y = 0
 
         self._build_ui()
         self._refresh_sidebar()
@@ -1979,6 +2041,12 @@ class DigitalNotebookApp(tk.Tk):
             activebackground=THEME["accent_light"],
             activeforeground=THEME["btn_active_fg"],
         )
+        if hasattr(self, "new_folder_btn"):
+            self.new_folder_btn.configure(
+                bg=THEME["btn_bg"],
+                fg=THEME["ink_text"],
+                activebackground=THEME["sidebar_active"],
+            )
         self.nb_list_frame.configure(bg=THEME["sidebar_bg"])
         self.sb_footer.configure(bg=THEME["sidebar_bg"])
         self.save_status_lbl.configure(
@@ -2364,34 +2432,7 @@ class DigitalNotebookApp(tk.Tk):
         self._position_zoom_controls()
         self._sync_zoom_box_scrollbars()
 
-    def _apply_theme_to_zoom_box(self):
-        if not hasattr(self, "zoom_box"):
-            return
-        self.zoom_box.configure(
-            bg=THEME["toolbar_bg"], highlightbackground=THEME["toolbar_border"]
-        )
-        self.zb_inner.configure(bg=THEME["toolbar_bg"])
-        self.zb_btn_row.configure(bg=THEME["toolbar_bg"])
-        for b in (self.zb_minus_btn, self.zb_plus_btn):
-            b.configure(
-                bg=THEME["btn_bg"],
-                fg=THEME["ink_text"],
-                activebackground=THEME["accent"],
-                activeforeground=THEME["btn_active_fg"],
-            )
-        self.zb_reset_btn.configure(
-            bg=THEME["accent"],
-            fg=THEME["btn_active_fg"],
-            activebackground=THEME["accent_light"],
-            activeforeground=THEME["btn_active_fg"],
-        )
-        self.zb_pct_btn.configure(
-            bg=THEME["sidebar_bg"],
-            fg=THEME["ink_text"],
-            activebackground=THEME["accent"],
-            activeforeground=THEME["btn_active_fg"],
-        )
-        self._draw_zoom_toggle_icon()
+    
 
     # -------------------------------------------------------------------------
     # DATA ACCESSORS
@@ -2468,7 +2509,21 @@ class DigitalNotebookApp(tk.Tk):
             pady=8,
             command=self._create_notebook,
         )
-        self.new_nb_btn.pack(fill=tk.X, padx=14, pady=(0, 12))
+        self.new_nb_btn.pack(fill=tk.X, padx=14, pady=(0, 6))
+
+        self.new_folder_btn = tk.Button(
+            self.sidebar,
+            text="+  New Folder",
+            font=("Georgia", 9),
+            bg=THEME["btn_bg"],
+            fg=THEME["ink_text"],
+            activebackground=THEME["sidebar_active"],
+            relief=tk.FLAT,
+            cursor="hand2",
+            pady=5,
+            command=self._create_folder,
+        )
+        self.new_folder_btn.pack(fill=tk.X, padx=14, pady=(0, 10))
 
         self.nb_list_frame = tk.Frame(self.sidebar, bg=THEME["sidebar_bg"])
         self.nb_list_frame.pack(fill=tk.BOTH, expand=True, padx=8)
@@ -3039,6 +3094,8 @@ class DigitalNotebookApp(tk.Tk):
         sel = self.page_canvas._get_ordered_selection()
         if (
             not sel
+            or self.page_canvas.is_dragging_selection
+            or not self.page_canvas.has_page_focus
             or self.current_mode.get() != "write"
             or self.page_canvas.is_animating
         ):
@@ -3265,73 +3322,225 @@ class DigitalNotebookApp(tk.Tk):
             )
 
     # -------------------------------------------------------------------------
-    # SIDEBAR NOTEBOOK MANAGEMENT
+    # SIDEBAR NOTEBOOK & FOLDER MANAGEMENT (WITH DRAG & DROP)
     # -------------------------------------------------------------------------
+    def _create_folder(self):
+        name = simpledialog.askstring(
+            "New Folder", "Enter a name for your new folder:", parent=self
+        )
+        if not name or not name.strip():
+            return
+        self.data.setdefault("folders", []).append(
+            {
+                "id": str(uuid.uuid4()),
+                "name": name.strip(),
+                "collapsed": False,
+            }
+        )
+        self._refresh_sidebar()
+        self.trigger_autosave()
+
+    def _toggle_folder(self, folder):
+        folder["collapsed"] = not folder.get("collapsed", False)
+        self._refresh_sidebar()
+        self.trigger_autosave()
+
+    def _rename_folder(self, folder):
+        new_name = simpledialog.askstring(
+            "Rename Folder",
+            "Enter a new folder name:",
+            initialvalue=folder["name"],
+            parent=self,
+        )
+        if new_name and new_name.strip():
+            folder["name"] = new_name.strip()
+            self._refresh_sidebar()
+            self.trigger_autosave()
+
+    def _delete_folder(self, folder):
+        confirm = messagebox.askyesno(
+            "Delete Folder",
+            f"Delete folder '{folder['name']}'?\nNotebooks inside will be kept and moved to the top level.",
+            parent=self,
+        )
+        if not confirm:
+            return
+        for nb in self.data["notebooks"]:
+            if nb.get("folder_id") == folder["id"]:
+                nb["folder_id"] = None
+        self.data["folders"] = [
+            f for f in self.data.get("folders", []) if f["id"] != folder["id"]
+        ]
+        self._refresh_sidebar()
+        self.trigger_autosave()
+
+    def _on_nb_press(self, event, nb_id):
+        self._drag_notebook_id = nb_id
+        self._drag_start_y = event.y_root
+
+    def _on_nb_release(self, event, nb_id):
+        if self._drag_notebook_id != nb_id:
+            return
+        self._drag_notebook_id = None
+        moved = abs(event.y_root - self._drag_start_y) > 8
+        if not moved:
+            self._select_notebook(nb_id)
+            return
+
+        # Check which folder row (if any) the pointer was released over
+        target_widget = self.winfo_containing(event.x_root, event.y_root)
+        target_folder_id = None
+        w = target_widget
+        while w is not None:
+            fid = getattr(w, "_folder_id", None)
+            if fid is not None:
+                target_folder_id = fid
+                break
+            w = getattr(w, "master", None)
+
+        for nb in self.data["notebooks"]:
+            if nb["id"] == nb_id:
+                if nb.get("folder_id") != target_folder_id:
+                    nb["folder_id"] = target_folder_id
+                    self._refresh_sidebar()
+                    self.trigger_autosave()
+                break
+
+    def _render_notebook_row(self, nb, indent=0):
+        active_id = self.data.get("active_notebook_id")
+        is_active = nb["id"] == active_id
+        row_bg = THEME["sidebar_active"] if is_active else THEME["sidebar_bg"]
+
+        item = tk.Frame(
+            self.nb_list_frame,
+            bg=row_bg,
+            pady=6,
+            padx=10,
+            cursor="hand2",
+        )
+        item.pack(fill=tk.X, pady=1, padx=(indent, 0))
+
+        title_lbl = tk.Label(
+            item,
+            text=f"📓  {nb['name']}",
+            font=("Georgia", 10, "bold" if is_active else "normal"),
+            fg=THEME["ink_text"],
+            bg=row_bg,
+            anchor="w",
+        )
+        title_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        del_btn = tk.Button(
+            item,
+            text="✕",
+            font=("Arial", 8),
+            fg=THEME["muted_text"],
+            bg=row_bg,
+            activebackground=THEME["sidebar_hover"],
+            relief=tk.FLAT,
+            bd=0,
+            padx=4,
+            cursor="hand2",
+            command=lambda n=nb: self._delete_notebook(n),
+        )
+        del_btn.pack(side=tk.RIGHT)
+
+        ren_btn = tk.Button(
+            item,
+            text="✎",
+            font=("Arial", 9),
+            fg=THEME["muted_text"],
+            bg=row_bg,
+            activebackground=THEME["sidebar_hover"],
+            relief=tk.FLAT,
+            bd=0,
+            padx=4,
+            cursor="hand2",
+            command=lambda n=nb: self._rename_notebook(n),
+        )
+        ren_btn.pack(side=tk.RIGHT)
+
+        for widget in (item, title_lbl):
+            widget.bind("<ButtonPress-1>", lambda e, n_id=nb["id"]: self._on_nb_press(e, n_id))
+            widget.bind("<ButtonRelease-1>", lambda e, n_id=nb["id"]: self._on_nb_release(e, n_id))
+
     def _refresh_sidebar(self):
         for child in self.nb_list_frame.winfo_children():
             child.destroy()
 
-        active_id = self.data.get("active_notebook_id")
+        folders = self.data.get("folders", [])
+        folder_ids = {f["id"] for f in folders}
 
-        for nb in self.data["notebooks"]:
-            is_active = nb["id"] == active_id
-            row_bg = THEME["sidebar_active"] if is_active else THEME["sidebar_bg"]
-
-            item = tk.Frame(
+        # Top-level folders (same hierarchy level as folderless notebooks)
+        for folder in folders:
+            is_collapsed = folder.get("collapsed", False)
+            arrow = "▸" if is_collapsed else "▾"
+            f_row = tk.Frame(
                 self.nb_list_frame,
-                bg=row_bg,
-                pady=7,
-                padx=10,
+                bg=THEME["sidebar_hover"],
+                pady=5,
+                padx=8,
                 cursor="hand2",
             )
-            item.pack(fill=tk.X, pady=2)
+            f_row._folder_id = folder["id"]
+            f_row.pack(fill=tk.X, pady=(4, 1))
 
-            title_lbl = tk.Label(
-                item,
-                text=f"📓  {nb['name']}",
-                font=("Georgia", 10, "bold" if is_active else "normal"),
+            f_lbl = tk.Label(
+                f_row,
+                text=f"{arrow} 📁  {folder['name']}",
+                font=("Georgia", 10, "bold"),
                 fg=THEME["ink_text"],
-                bg=row_bg,
+                bg=THEME["sidebar_hover"],
                 anchor="w",
             )
-            title_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            f_lbl._folder_id = folder["id"]
+            f_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-            del_btn = tk.Button(
-                item,
+            f_del = tk.Button(
+                f_row,
                 text="✕",
                 font=("Arial", 8),
                 fg=THEME["muted_text"],
-                bg=row_bg,
-                activebackground=THEME["sidebar_hover"],
+                bg=THEME["sidebar_hover"],
+                activebackground=THEME["sidebar_active"],
                 relief=tk.FLAT,
                 bd=0,
                 padx=4,
                 cursor="hand2",
-                command=lambda n=nb: self._delete_notebook(n),
+                command=lambda f=folder: self._delete_folder(f),
             )
-            del_btn.pack(side=tk.RIGHT)
+            f_del._folder_id = folder["id"]
+            f_del.pack(side=tk.RIGHT)
 
-            ren_btn = tk.Button(
-                item,
+            f_ren = tk.Button(
+                f_row,
                 text="✎",
                 font=("Arial", 9),
                 fg=THEME["muted_text"],
-                bg=row_bg,
-                activebackground=THEME["sidebar_hover"],
+                bg=THEME["sidebar_hover"],
+                activebackground=THEME["sidebar_active"],
                 relief=tk.FLAT,
                 bd=0,
                 padx=4,
                 cursor="hand2",
-                command=lambda n=nb: self._rename_notebook(n),
+                command=lambda f=folder: self._rename_folder(f),
             )
-            ren_btn.pack(side=tk.RIGHT)
+            f_ren._folder_id = folder["id"]
+            f_ren.pack(side=tk.RIGHT)
 
-            item.bind(
-                "<Button-1>", lambda e, n_id=nb["id"]: self._select_notebook(n_id)
-            )
-            title_lbl.bind(
-                "<Button-1>", lambda e, n_id=nb["id"]: self._select_notebook(n_id)
-            )
+            f_row.bind("<Button-1>", lambda e, f=folder: self._toggle_folder(f))
+            f_lbl.bind("<Button-1>", lambda e, f=folder: self._toggle_folder(f))
+
+            if not is_collapsed:
+                for nb in self.data["notebooks"]:
+                    if nb.get("folder_id") == folder["id"]:
+                        self._render_notebook_row(nb, indent=16)
+
+        # Folderless notebooks at the top level
+        for nb in self.data["notebooks"]:
+            fid = nb.get("folder_id")
+            if not fid or fid not in folder_ids:
+                self._render_notebook_row(nb, indent=0)
 
     def _select_notebook(self, notebook_id):
         if notebook_id == self.data.get("active_notebook_id"):
@@ -3352,6 +3561,7 @@ class DigitalNotebookApp(tk.Tk):
         new_nb = {
             "id": str(uuid.uuid4()),
             "name": name.strip(),
+            "folder_id": None,
             "active_page_index": 0,
             "pages": [self.storage.create_default_page("lined")],
         }
